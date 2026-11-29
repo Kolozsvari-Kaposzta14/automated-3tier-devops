@@ -1,0 +1,123 @@
+name: Production Lifecycle Approval
+
+# Bind the approval to the exact operation and release transition.
+run-name: >-
+  Production ${{ inputs.operation }}
+  ${{ inputs.source_release }} to ${{ inputs.target_release }}
+  manifest=${{ inputs.manifest_sha256 }}
+  acceptance=${{ inputs.acceptance_sha256 }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Production lifecycle operation
+        required: true
+        type: choice
+        options:
+          - update
+          - rollback
+
+      source_release:
+        description: Currently accepted production release
+        required: true
+        type: string
+
+      target_release:
+        description: Intended production release
+        required: true
+        type: string
+
+      manifest_sha256:
+        description: Target release manifest SHA256
+        required: true
+        type: string
+
+      acceptance_sha256:
+        description: Target acceptance evidence SHA256
+        required: true
+        type: string
+
+# This workflow authorizes deployment but does not deploy.
+# No repository write permissions or AWS access are required.
+permissions: {}
+
+jobs:
+  validate-request:
+    name: Validate Lifecycle Request
+
+    if: github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 5
+
+    steps:
+      - name: Validate lifecycle inputs
+        shell: bash
+
+        env:
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_RELEASE: ${{ inputs.source_release }}
+          TARGET_RELEASE: ${{ inputs.target_release }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          ACCEPTANCE_SHA256: ${{ inputs.acceptance_sha256 }}
+
+        run: |
+          set -Eeuo pipefail
+
+          RELEASE_PATTERN='^sha-[0-9a-f]{12}-[1-9][0-9]{0,19}-[1-9][0-9]{0,9}$'
+
+          [[ "$OPERATION" == update || "$OPERATION" == rollback ]]
+
+          [[ "$SOURCE_RELEASE" =~ $RELEASE_PATTERN ]]
+          [[ "$TARGET_RELEASE" =~ $RELEASE_PATTERN ]]
+
+          [[ "$SOURCE_RELEASE" != "$TARGET_RELEASE" ]]
+
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$ACCEPTANCE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+
+          echo "Lifecycle request validated"
+
+  authorize-lifecycle:
+    name: Authorize Production Lifecycle
+
+    needs: validate-request
+
+    if: github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 5
+
+    # Reuse the existing protected production environment.
+    # This job must receive manual approval.
+    environment: production
+
+    steps:
+      - name: Record authorized lifecycle request
+        shell: bash
+
+        env:
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_RELEASE: ${{ inputs.source_release }}
+          TARGET_RELEASE: ${{ inputs.target_release }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          ACCEPTANCE_SHA256: ${{ inputs.acceptance_sha256 }}
+
+        run: |
+          set -Eeuo pipefail
+
+          {
+            echo "## Production lifecycle authorization"
+            echo
+            printf -- '- Operation: %s\n' "$OPERATION"
+            printf -- '- Source release: %s\n' "$SOURCE_RELEASE"
+            printf -- '- Target release: %s\n' "$TARGET_RELEASE"
+            printf -- '- Manifest SHA256: %s\n' "$MANIFEST_SHA256"
+            printf -- '- Acceptance SHA256: %s\n' "$ACCEPTANCE_SHA256"
+            echo
+            echo "Authorized for controlled local deployment."
+            echo "No production containers were modified."
+          } >> "$GITHUB_STEP_SUMMARY"
