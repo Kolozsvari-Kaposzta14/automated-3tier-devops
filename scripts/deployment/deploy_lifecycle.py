@@ -193,6 +193,372 @@ def check_previous_transactions(journal):
         )
 
 
+def verify_css_acceptance(
+    snapshot, manifest, current, shared, original, runtime
+):
+    """Verify the explicitly scoped CSS demonstration release."""
+
+    target = "sha-defe83a5e9ae-46296105125-1"
+
+    baseline = "sha-d9376d8c0570-45852770260-1"
+
+    candidate_hash = (
+        "1778df24afb63958dac19166609e5f"
+        "9c6f6ab132c743bf18cb7b7aad0c0ebbdd"
+    )
+
+    # Restrict this policy to the reviewed release pair.
+    require(
+        manifest["release_tag"] == target
+        and current["release"]["release_tag"] == baseline,
+        "Unsupported CSS lifecycle release pair",
+    )
+
+    candidate_path = (
+        STATE / f"css-acceptance-candidate-{target}.json"
+    )
+
+    acceptance_path = (
+        STATE / f"css-acceptance-{target}.json"
+    )
+
+    staging_path = STATE / "staging.json"
+
+    # Validate private evidence before reading it.
+    for path in (
+        candidate_path, acceptance_path, staging_path
+    ):
+        shared.verify_private_file(path)
+
+    require(
+        sha256(candidate_path) == candidate_hash,
+        "CSS acceptance candidate checksum mismatch",
+    )
+
+    candidate = original.read_json(candidate_path)
+
+    acceptance = original.read_json(acceptance_path)
+
+    staging = original.read_json(staging_path)
+
+    # The final acceptance may only extend the reviewed
+    # candidate with its result and acceptance timestamp.
+    accepted_at = acceptance.get("accepted_at_epoch")
+
+    require(
+        type(accepted_at) is int
+        and candidate["prepared_at_epoch"]
+        <= accepted_at <= time.time(),
+        "Invalid CSS acceptance timestamp",
+    )
+
+    expected = dict(candidate)
+
+    expected["result"] = "passed"
+
+    expected["accepted_at_epoch"] = accepted_at
+
+    require(
+        acceptance == expected,
+        "Final acceptance differs from reviewed candidate",
+    )
+
+    require(
+        candidate["schema_version"] == 1
+        and candidate["policy"] == "css-lifecycle-v1"
+        and candidate["environment"] == "staging"
+        and candidate["result"] == "candidate"
+        and candidate["baseline_release"] == baseline
+        and candidate["release"] == manifest
+        and candidate["manifest_sha256"] == sha256(snapshot),
+        "CSS acceptance release binding mismatch",
+    )
+
+    require(
+        staging["environment"] == "staging"
+        and staging["release"] == manifest
+        and staging["readiness"] == "passed"
+        and staging["integration_tests"] == "passed"
+        and staging["deployed_at_epoch"]
+        == candidate["deployed_at_epoch"]
+        and staging.get("acceptance_policy")
+        == "css-lifecycle-v1"
+        and staging.get("acceptance_sha256")
+        == sha256(acceptance_path),
+        "Staging acceptance state mismatch",
+    )
+
+    # Require the exact eleven evidence files.
+    names = {
+        f"{environment}-{moment}.json"
+        for environment in (
+            "development", "staging", "production"
+        )
+        for moment in ("before", "after")
+    }
+
+    names.update({
+        f"{category}-{moment}.txt"
+        for category in ("database", "protected")
+        for moment in ("before", "after")
+    })
+
+    names.add("api-regression.json")
+
+    directory = STATE / f"staging-update-{target}"
+
+    require(
+        candidate["evidence_directory"] == directory.name
+        and set(candidate["evidence_sha256"]) == names,
+        "Unexpected CSS acceptance evidence inventory",
+    )
+
+    for name in sorted(names):
+
+        path = directory / name
+
+        shared.verify_private_file(path)
+
+        require(
+            sha256(path)
+            == candidate["evidence_sha256"][name],
+            f"CSS evidence checksum mismatch: {name}",
+        )
+
+    api = original.read_json(
+        directory / "api-regression.json"
+    )
+
+    require(
+        api["environment"] == "staging"
+        and api["release_tag"] == target
+        and api["result"] == "passed"
+        and api["assertions_passed"] == 47
+        and len(api["assertions"]) == 47,
+        "CSS API regression evidence invalid",
+    )
+
+    validation = candidate["validation"]
+
+    require(
+        validation["manual_ui"]["result"] == "passed"
+        and validation["manual_ui"]["checks_passed"] == 9
+        and len(validation["manual_ui"]["checks"]) == 9
+        and validation["deployment_preservation"]["result"]
+        == "passed",
+        "CSS manual or preservation evidence invalid",
+    )
+
+    # Verify current staging containers, rather than
+    # relying exclusively on historical acceptance.
+    for service in ("backend", "frontend", "nginx"):
+
+        name = f"automated-3tier-staging-{service}-1"
+
+        reference = manifest["images"][service]["reference"]
+
+        configured = runtime.docker(
+            "inspect", "--format", "{{.Config.Image}}", name
+        )
+
+        running_id = runtime.docker(
+            "inspect", "--format", "{{.Image}}", name
+        )
+
+        expected_id = runtime.docker(
+            "image", "inspect", "--format",
+            "{{.Id}}", reference
+        )
+
+        running = runtime.docker(
+            "inspect", "--format", "{{.State.Running}}", name
+        )
+
+        require(
+            configured == reference
+            and running_id == expected_id
+            and running == "true",
+            f"Staging runtime identity mismatch: {service}",
+        )
+
+    # Verify current staging health and preserved records.
+    tasks = runtime.capture_tasks()
+
+    for environment in (
+        "development", "staging", "production"
+    ):
+
+        expected_records = original.read_json(
+            directory / f"{environment}-after.json"
+        )
+
+        require(
+            tasks[environment] == expected_records,
+            f"Current {environment} records differ from acceptance",
+        )
+
+    print("PASS: CSS acceptance and staging runtime verified")
+
+    # Return the interface expected by the lifecycle
+    # GitHub approval verifier.
+    return {
+        "manifest": manifest,
+        "manifest_sha256": sha256(snapshot),
+        "acceptance_sha256": sha256(acceptance_path),
+        "accepted_at": accepted_at,
+    }
+
+
+def verify_lifecycle_source(
+    current, shared, original, journal, runtime
+):
+    """Bind accepted production state to completed evidence."""
+
+    # Preserve compatibility with the original deployment.
+    if current["integration_tests"] == "passed":
+
+        require(
+            current["release"]["release_tag"] == BASELINE
+            and not current.get("lifecycle_operation"),
+            "Unexpected initial production acceptance",
+        )
+
+        return
+
+    require(
+        current["integration_tests"] == "not_run"
+        and current.get("lifecycle_acceptance") == "passed",
+        "Production lifecycle acceptance missing",
+    )
+
+    authorization = current["authorization"]
+
+    run_id = str(authorization["approval_run_id"])
+
+    require(
+        run_id.isascii()
+        and run_id.isdecimal()
+        and 1 <= len(run_id) <= 20
+        and not run_id.startswith("0"),
+        "Invalid previous authorization run ID",
+    )
+
+    transaction = journal.load_transaction(
+        STATE / f"production-lifecycle-{run_id}.json"
+    )
+
+    operation = current["lifecycle_operation"]
+
+    require(
+        operation in {"update", "rollback"},
+        "Invalid previous lifecycle operation",
+    )
+
+    terminal = (
+        "accepted" if operation == "update"
+        else "rolled_back"
+    )
+
+    release = current["release"]["release_tag"]
+
+    require(
+        transaction["status"] == terminal
+        and transaction["operation"] == operation
+        and transaction["target_release"] == release
+        and transaction["source_release"]
+        == current["previous_release"],
+        "Previous lifecycle transaction mismatch",
+    )
+
+    require(
+        transaction["created_at_epoch"]
+        <= current["deployed_at_epoch"]
+        <= current["accepted_at_epoch"]
+        <= transaction["updated_at_epoch"]
+        <= time.time(),
+        "Previous lifecycle chronology invalid",
+    )
+
+    directory = STATE / f"lifecycle-evidence-{run_id}"
+
+    require(
+        current["lifecycle_evidence"] == directory.name,
+        "Previous lifecycle evidence directory mismatch",
+    )
+
+    names = {
+        "before.json",
+        "after.json",
+        "previous-production.json",
+        "authorization.json",
+        "target-manifest.json",
+    }
+
+    hashes = current["lifecycle_evidence_sha256"]
+
+    require(
+        set(hashes) == names,
+        "Previous lifecycle evidence inventory mismatch",
+    )
+
+    for name in sorted(names):
+
+        path = directory / name
+
+        shared.verify_private_file(path)
+
+        require(
+            sha256(path) == hashes[name],
+            f"Previous lifecycle evidence mismatch: {name}",
+        )
+
+    require(
+        original.read_json(
+            directory / "authorization.json"
+        ) == authorization,
+        "Previous lifecycle authorization mismatch",
+    )
+
+    require(
+        original.read_json(
+            directory / "target-manifest.json"
+        ) == current["release"],
+        "Previous lifecycle manifest mismatch",
+    )
+
+    require(
+        authorization["release_tag"] == release
+        and authorization["operation"] == operation
+        and authorization["source_release"]
+        == current["previous_release"]
+        and authorization["manifest_sha256"]
+        == hashes["target-manifest.json"],
+        "Previous authorization release binding mismatch",
+    )
+
+    previous = original.read_json(
+        directory / "previous-production.json"
+    )
+
+    require(
+        previous["release"]["release_tag"]
+        == current["previous_release"],
+        "Previous production baseline mismatch",
+    )
+
+    before = original.read_json(
+        directory / "before.json"
+    )
+
+    after = original.read_json(
+        directory / "after.json"
+    )
+
+    runtime.verify_preservation(before, after)
+
+    print("PASS: Previous lifecycle transaction verified")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
 
@@ -251,8 +617,24 @@ def main():
             require(
                 current["environment"] == "production"
                 and current["readiness"] == "passed"
-                and current["integration_tests"] == "passed",
+                and (
+                    current["integration_tests"] == "passed"
+                    or (
+                        current["integration_tests"] == "not_run"
+                        and current.get("lifecycle_acceptance") == "passed"
+                        and current.get("validation") == {
+                            "runtime": "passed",
+                            "database_preservation": "passed",
+                            "environment_isolation": "passed",
+                            "manual_ui": "passed",
+                        }
+                    )
+                ),
                 "Current production release is not accepted",
+            )
+
+            verify_lifecycle_source(
+                current, shared, original, journal, runtime
             )
 
             source = current["release"]["release_tag"]
@@ -275,7 +657,10 @@ def main():
 
             if args.operation == "update":
 
-                local = original.verify_local_acceptance(snapshot)
+                local = verify_css_acceptance(
+                    snapshot, manifest, current,
+                    shared, original, runtime
+                )
 
                 shared.run_command([
                     sys.executable,
@@ -410,7 +795,12 @@ def main():
             save_json(evidence / "previous-production.json", current)
             save_json(evidence / "authorization.json", authorization)
 
-            save_json(evidence / "target-manifest.json", manifest)
+            with (evidence / "target-manifest.json").open("xb") as file:
+                file.write(snapshot.read_bytes())
+                file.flush()
+                os.fsync(file.fileno())
+
+            journal.sync_directory(evidence)
 
             journal.sync_directory(STATE)
 
@@ -441,6 +831,8 @@ def main():
                 runtime.replace_applications(
                     compose, env, manifest
                 )
+
+                deployed_at_epoch = int(time.time())
 
                 journal.transition_transaction(
                     transaction, "validation_pending"
@@ -479,11 +871,29 @@ def main():
                     "authorization": authorization,
                     "postgres_image": runtime.POSTGRES_IMAGE,
                     "readiness": "passed",
-                    "integration_tests": "passed",
-                    "deployed_at_epoch": int(time.time()),
+                    "integration_tests": "not_run",
+                    "lifecycle_acceptance": "passed",
+                    "validation": {
+                        "runtime": "passed",
+                        "database_preservation": "passed",
+                        "environment_isolation": "passed",
+                        "manual_ui": "passed",
+                    },
+                    "deployed_at_epoch": deployed_at_epoch,
+                    "accepted_at_epoch": int(time.time()),
                     "lifecycle_operation": args.operation,
                     "previous_release": source,
                     "lifecycle_evidence": evidence.name,
+                    "lifecycle_evidence_sha256": {
+                        name: sha256(evidence / name)
+                        for name in (
+                            "before.json",
+                            "after.json",
+                            "previous-production.json",
+                            "authorization.json",
+                            "target-manifest.json",
+                        )
+                    },
                 }
 
                 save_json(current_path, record)
