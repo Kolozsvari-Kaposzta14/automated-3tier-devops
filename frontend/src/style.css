@@ -1,5 +1,5 @@
 /* The three-column board is responsive: it becomes a single column on phones. */
-:root { font-family: Inter, system-ui, sans-serif; color: #172b4d; background: #dcfce7; }
+:root { font-family: Inter, system-ui, sans-serif; color: #172b4d; background: oklab(69.932% 0.10863 -0.07229); }
 * { box-sizing: border-box; }
 body { margin: 0; }
 .shell { max-width: 1200px; margin: 0 auto; padding: 38px 22px; }
